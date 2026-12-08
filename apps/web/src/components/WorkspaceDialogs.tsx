@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { Download, ExternalLink, FileUp, Keyboard, LoaderCircle, MonitorCog } from 'lucide-react'
 import * as Slider from '@radix-ui/react-slider'
 import { AppDialog, Button, Field } from './primitives'
+import { OfflineReadiness } from './OfflineReadiness'
 import { useUiStore } from '../state/uiStore'
 import { useDocumentStore } from '../state/documentStore'
 import { exportPng, exportSvg } from '../lib/exportDocument'
@@ -51,6 +52,7 @@ export function WorkspaceDialogs() {
             <Field label="Stabilization" value={`${stabilization}%`}><Slider.Root min={0} max={100} value={[stabilization]} onValueChange={(value) => setStabilization(value[0] ?? stabilization)}><Slider.Track><Slider.Range /></Slider.Track><Slider.Thumb /></Slider.Root></Field>
             <label className="switch-row"><span><strong>Simulated pressure</strong><small>Use velocity-based pressure for mouse input.</small></span><input type="checkbox" checked={simulatePressure} onChange={(event) => setSimulatePressure(event.target.checked)} /></label>
           </section>
+          <OfflineReadiness />
           <button className="text-action" onClick={() => { setSettingsOpen(false); setShortcutsOpen(true) }}><Keyboard size={16} />View keyboard shortcuts</button>
         </div>
       </AppDialog>

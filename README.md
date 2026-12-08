@@ -18,6 +18,30 @@ Open `http://127.0.0.1:5173/draw`.
 
 The frontend does not require a backend. Its fixture service simulates live reference results after each completed stroke. Type `slow`, `error`, or `empty` into the optional reference hint to exercise those states.
 
+### Install it and use it offline
+
+The frontend is a PWA. The first visit caches the full app shell (JS, CSS,
+fonts, icons, `index.html`), so afterwards `/draw` opens with no network — and
+no dev server — once the build has been served at least once:
+
+```bash
+npm run build
+npm run preview        # http://127.0.0.1:4173/draw
+```
+
+- **Install**: Chromium offers *Install drawable* under **Settings → Offline**.
+  On iPad/iPhone use Safari's **Share → Add to Home Screen**; the installed app
+  also stops Safari from discarding the tab mid-drawing.
+- **Updates**: a new build waits instead of reloading you. An *Update ready*
+  banner reloads on request — pending strokes are flushed first, and other open
+  tabs restart on the new build so they never run old code against a new cache.
+- **Real search mode** still talks to `/api`, which is never cached: with the
+  API stopped, real mode reports it as unavailable rather than serving a stale
+  response. Fixture mode needs no network at all.
+- `npm run verify:offline-shell` checks the built output (every emitted file
+  precached, nothing under `/api`, all manifest icons present). Icons come from
+  `apps/web/public/favicon.svg` via `npm run pwa:icons`.
+
 Use **Export drawing → drawable project · Editable** to save a lossless `.drawable` project. **Import sketch** accepts `.drawable`, PNG, and self-contained SVG files and opens each imported sketch as an independent drawing in a new tab.
 
 ## Checks
@@ -26,8 +50,13 @@ Use **Export drawing → drawable project · Editable** to save a lossless `.dra
 npm run check
 npm test
 npm run build
+npm run verify:offline-shell
 npm run test:e2e
 ```
+
+The Playwright suite starts two servers: `vite dev` on port 5173 for the
+workspace specs and `vite build && vite preview` on port 4173 for the offline
+shell spec (a service worker only exists in a production build).
 
 The artist workspace is at `/draw`. `/benchmark` remains a fixture scaffold. `/setup` is the private source-terms and reference-review handoff; `/curate` is the opt-in local image-labeling workspace. Both require the FastAPI API and remain separate from real search and gallery activation.
 
