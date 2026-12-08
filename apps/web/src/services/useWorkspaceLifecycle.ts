@@ -1,13 +1,15 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { countDocumentStrokes } from '../lib/drawing'
 import type { DrawingDocument } from '../lib/types'
-import { useDocumentStore } from '../state/documentStore'
+import { useDocumentStore, useDocumentStoreApi } from '../state/documentStore'
 import { useSearchStore } from '../state/searchStore'
 import { useUiStore } from '../state/uiStore'
+import { createAutosave } from './autosave'
 import { getFrontendServices } from './frontendServices'
-import { cleanupExpiredImports, loadDocument, materializeStagedImport, saveDocument, type LoadedDocument } from './persistence'
+import { cleanupExpiredImports, clearRecoveryBuffer, flushDocument, loadDocument, materializeStagedImport, requestPersistentStorage, saveDocument, type LoadedDocument } from './persistence'
 import { prepareSnapshot } from './snapshotClient'
 import { acquireDocumentLease, type DocumentLease } from './documentLock'
+import { getResumeDocumentId, setResumeDocumentId } from './tabSession'
 
 export function useWorkspaceLifecycle() {
   const document = useDocumentStore((state) => state.document)
@@ -24,12 +26,19 @@ export function useWorkspaceLifecycle() {
   const setResponse = useSearchStore((state) => state.setResponse)
   const setError = useSearchStore((state) => state.setError)
   const theme = useUiStore((state) => state.theme)
+  const storeApi = useDocumentStoreApi()
   const [restoreCandidate, setRestoreCandidate] = useState<LoadedDocument | null>(null)
   const [saveState, setSaveState] = useState<'saved' | 'saving' | 'error'>('saved')
   const [notice, setNotice] = useState<string | null>(null)
   const previousRevision = useRef(document.revision)
   const lease = useRef<DocumentLease | null>(null)
   const activationVersion = useRef(0)
+
+  const autosave = useMemo(() => createAutosave({
+    save: (payload) => saveDocument(payload.document, payload.activeLayerId),
+    flushSave: (payload) => flushDocument(payload.document, payload.activeLayerId),
+    onStateChange: setSaveState,
+  }), [])
 
   const setDocumentUrl = (documentId: string) => {
     const url = new URL(window.location.href)
@@ -65,16 +74,23 @@ export function useWorkspaceLifecycle() {
     lease.current = nextLease
     replaceDocument(next.document, next.activeLayerId)
     setDocumentUrl(next.document.id)
+    setResumeDocumentId(next.document.id)
     setHydrated(true)
   }
 
   useEffect(() => {
     let active = true
     const load = async () => {
+      // Best-effort: without persistent storage the browser may evict the
+      // drawing database under storage pressure.
+      void requestPersistentStorage()
       void cleanupExpiredImports().catch(() => undefined)
       const parameters = new URLSearchParams(window.location.search)
       const importToken = parameters.get('import')
-      const requestedDocument = parameters.get('document') ?? undefined
+      // The URL pins a tab to its drawing across reloads; the in-tab resume id
+      // covers client-side returns (workspace switcher). A bare load without
+      // either falls back to "the last drawing saved anywhere".
+      const requestedDocument = parameters.get('document') ?? getResumeDocumentId() ?? undefined
       const saved = importToken ? await materializeStagedImport(importToken) : await loadDocument(requestedDocument)
       if (!active) return
       if (importToken && !saved) {
@@ -84,8 +100,13 @@ export function useWorkspaceLifecycle() {
         return
       }
       const hasInk = saved?.document.layers.some((layer) => layer.operations.length)
-      if (saved && hasInk && !importToken) setRestoreCandidate(saved)
-      else if (saved) {
+      if (saved && hasInk && !importToken) {
+        // Pin the offer to this tab before the user decides: a refresh must
+        // re-offer this drawing even if another tab saves in the meantime.
+        setResumeDocumentId(saved.document.id)
+        setDocumentUrl(saved.document.id)
+        setRestoreCandidate(saved)
+      } else if (saved) {
         await activateDocument(saved)
         if (importToken) setNotice('Imported sketch opened as a new local drawing.')
       } else {
@@ -106,12 +127,41 @@ export function useWorkspaceLifecycle() {
 
   useEffect(() => {
     if (!hasHydrated) return
-    setSaveState('saving')
-    const timer = window.setTimeout(() => {
-      saveDocument(document, activeLayerId).then(() => setSaveState('saved')).catch(() => setSaveState('error'))
-    }, 500)
-    return () => window.clearTimeout(timer)
-  }, [activeLayerId, document, hasHydrated])
+    let scheduled: { document: DrawingDocument; activeLayerId: string } | null = null
+    const schedule = () => {
+      const state = storeApi.getState()
+      if (scheduled?.document === state.document && scheduled.activeLayerId === state.activeLayerId) return
+      scheduled = { document: state.document, activeLayerId: state.activeLayerId }
+      autosave.schedule(scheduled)
+    }
+    schedule()
+    // Subscribe instead of tracking `document` through render effects so an edit
+    // that lands right before pagehide reaches the flush synchronously, without
+    // waiting for React to flush effects.
+    return storeApi.subscribe(schedule)
+  }, [autosave, hasHydrated, storeApi])
+
+  useEffect(() => {
+    // The 500 ms debounce alone loses strokes when the tab closes, hides (tab
+    // switch, app switch, screen lock), navigates, or the workspace unmounts, so
+    // flush the pending save at those boundaries. beforeunload is the only hook
+    // that still runs early enough for an IndexedDB write to commit during page
+    // teardown; pagehide/visibilitychange cover mobile and tab switches where
+    // unload events are unreliable but the page stays alive.
+    const flush = () => { void autosave.flushNow() }
+    const onVisibilityChange = () => {
+      if (globalThis.document.visibilityState === 'hidden') void autosave.flushNow()
+    }
+    window.addEventListener('beforeunload', flush)
+    window.addEventListener('pagehide', flush)
+    globalThis.document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      window.removeEventListener('beforeunload', flush)
+      window.removeEventListener('pagehide', flush)
+      globalThis.document.removeEventListener('visibilitychange', onVisibilityChange)
+      autosave.dispose()
+    }
+  }, [autosave])
 
   useEffect(() => {
     if (!hasHydrated || !document.trace.assetId || document.trace.imageUrl) return
@@ -175,6 +225,7 @@ export function useWorkspaceLifecycle() {
     setRestoreCandidate(null)
   }
   const discard = () => {
+    if (restoreCandidate) clearRecoveryBuffer(restoreCandidate.document.id)
     setRestoreCandidate(null)
     const blank = useDocumentStore.getState().document
     void activateDocument({ document: blank, activeLayerId: 'layer-1' })

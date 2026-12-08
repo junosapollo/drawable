@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef } from 'react'
 import { makeStrokeOperation, renderDrawingOperation, renderLayer, renderOperation } from '../lib/drawing'
 import { LOGICAL_SIZE, type DrawingOperation, type DrawPoint, type StrokeOperation } from '../lib/types'
-import { useDocumentStore } from '../state/documentStore'
+import { useDocumentStore, useDocumentStoreApi } from '../state/documentStore'
 import { useSearchStore } from '../state/searchStore'
 import { useViewStore } from '../state/viewStore'
 import { resolveRasterImages } from '../services/rasterAssets'
@@ -72,6 +72,7 @@ export function CanvasStage({ searchIntegration = 'fixture', readOnly = false }:
   const renderedDocumentId = useRef<string | null>(null)
   const renderedLayers = useRef(new Map<string, RenderedLayerState>())
 
+  const storeApi = useDocumentStoreApi()
   const document = useDocumentStore((state) => state.document)
   const activeLayerId = useDocumentStore((state) => state.activeLayerId)
   const activeTool = useDocumentStore((state) => state.activeTool)
@@ -290,7 +291,11 @@ export function CanvasStage({ searchIntegration = 'fixture', readOnly = false }:
   }
 
   const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (readOnly) return
+    // Strokes drawn before the saved drawing hydrates would be discarded when
+    // the loaded document replaces the placeholder, so input waits for hydration.
+    // Read the live store value: hydration flips it synchronously during
+    // activation, while a rendered snapshot would lag a paint behind.
+    if (readOnly || !storeApi.getState().hasHydrated) return
     event.currentTarget.setPointerCapture(event.pointerId)
     if (event.pointerType === 'touch') {
       touchPointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY })

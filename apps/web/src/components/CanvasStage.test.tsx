@@ -173,6 +173,9 @@ function makeDeferred() {
 }
 
 function renderWithStore(store: StoreApi<DocumentState>) {
+  // Pointer input is gated on hydration in the real workspace; these tests
+  // exercise the stage after activation would have completed.
+  store.setState({ hasHydrated: true })
   return render(
     <DocumentStoreProvider store={store}>
       <CanvasStage searchIntegration="disabled" />
