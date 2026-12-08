@@ -4,7 +4,7 @@ import type { DrawingDocument, StrokeOperation } from '../lib/types'
 import { documentsEquivalent, replaySequence } from '../services/recordingValidation'
 import type { DrawingSequenceCurrent } from '../services/recordingTypes'
 import { createDocumentStore, useDocumentStore, type DocumentCommand } from './documentStore'
-import { estimateOperationBytes } from './documentHistory'
+import { estimateHistoryBytes, estimateOperationBytes } from './documentHistory'
 
 const stroke = (id = 'stroke', points = 2): StrokeOperation => ({
   id,
@@ -397,5 +397,76 @@ describe('document store and recording replay', () => {
     for (let index = 0; index < 20; index += 1) store.getState().commitOperation(stroke(`stroke-${index}`, 50))
     const retained = store.getState().past.reduce((sum, entry) => sum + entry.bytes, 0)
     expect(retained).toBeLessThanOrEqual(20 * perStroke * 2)
+  })
+
+  it('does not evict stroke history on clearLayer and still walks back to empty after restoring', () => {
+    const count = 8
+    const sample = stroke('sample', 100)
+    const perStroke = estimateOperationBytes(sample)
+    const maxBytes = count * perStroke + 128
+    const store = createDocumentStore({ history: { maxBytes } })
+
+    for (let index = 0; index < count; index += 1) {
+      store.getState().commitOperation(stroke(`stroke-${index}`, 100))
+    }
+    expect(store.getState().past).toHaveLength(count)
+
+    store.getState().clearLayer('layer-1')
+    expect(operationsOf(store.getState().document, 0)).toHaveLength(0)
+    expect(store.getState().past).toHaveLength(count + 1)
+    expect(estimateHistoryBytes(store.getState().past)).toBe(maxBytes)
+
+    for (let index = 0; index < count; index += 1) {
+      const entry = store.getState().past[index]
+      expect(entry?.kind).toBe('operation_appended')
+      if (entry?.kind === 'operation_appended') {
+        expect(entry.operation.id).toBe(`stroke-${index}`)
+      }
+    }
+    expect(store.getState().past[count]?.kind).toBe('layer_cleared')
+
+    // Undo the clear to restore all strokes, then undo each stroke back to empty.
+    store.getState().undo()
+    expect(operationsOf(store.getState().document, 0)).toHaveLength(count)
+    for (let remaining = count - 1; remaining >= 0; remaining -= 1) {
+      store.getState().undo()
+      expect(operationsOf(store.getState().document, 0)).toHaveLength(remaining)
+    }
+    expect(store.getState().future).toHaveLength(count + 1)
+  })
+
+  it('handles clear -> undo -> clear without evicting strokes and counts imported clears against budget', () => {
+    const count = 6
+    const perStroke = estimateOperationBytes(stroke('sample', 80))
+    const maxBytes = count * perStroke + 128
+    const store = createDocumentStore({ history: { maxBytes } })
+
+    for (let index = 0; index < count; index += 1) {
+      store.getState().commitOperation(stroke(`stroke-${index}`, 80))
+    }
+    store.getState().clearLayer('layer-1')
+    store.getState().undo()
+    store.getState().clearLayer('layer-1')
+
+    expect(store.getState().past).toHaveLength(count + 1)
+    store.getState().undo()
+    expect(operationsOf(store.getState().document, 0)).toHaveLength(count)
+
+    // Imported/replaced documents start with empty `past`: a clear is the sole owner of
+    // those operations and must still be evicted when later commits exceed `maxBytes`.
+    const imported = structuredClone(store.getState().document)
+    store.getState().replaceDocument(imported)
+    expect(store.getState().past).toHaveLength(0)
+    store.getState().clearLayer('layer-1')
+    expect(store.getState().past).toHaveLength(1)
+    expect(estimateHistoryBytes(store.getState().past)).toBe(maxBytes)
+
+    store.getState().commitOperation(stroke('after-import-clear', 80))
+    expect(store.getState().past).toHaveLength(1)
+    const remaining = store.getState().past[0]
+    expect(remaining?.kind).toBe('operation_appended')
+    if (remaining?.kind === 'operation_appended') {
+      expect(remaining.operation.id).toBe('after-import-clear')
+    }
   })
 })

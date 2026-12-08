@@ -70,10 +70,12 @@ export function layerMovedEntry(layerId: string, from: number, to: number): Hist
   return { kind: 'layer_moved', layerId, from, to, bytes: 128 }
 }
 
+const CLEAR_ENTRY_BYTES = 128
+
 export function layerClearedEntry(layerId: string, operations: DrawingOperation[]): HistoryEntry {
-  let bytes = 128
-  for (const operation of operations) bytes += estimateOperationBytes(operation)
-  return { kind: 'layer_cleared', layerId, operations, bytes }
+  // Charge only the clear record's own metadata overhead; shared operation objects
+  // and immutable `points` arrays are deduplicated by identity during budget accounting.
+  return { kind: 'layer_cleared', layerId, operations, bytes: CLEAR_ENTRY_BYTES }
 }
 
 export function titleChangedEntry(before: string, after: string): HistoryEntry {
@@ -174,24 +176,96 @@ export function applyHistoryEntry(
   }
 }
 
-export function trimPast(entries: HistoryEntry[], limits: HistoryLimits): HistoryEntry[] {
-  let total = entries.reduce((sum, entry) => sum + entry.bytes, 0)
-  let start = 0
-  // Keep at least the newest entry even if it alone exceeds maxBytes.
-  while (entries.length - start > limits.maxEntries || (total > limits.maxBytes && entries.length - start > 1)) {
-    total -= entries[start]!.bytes
-    start += 1
+function applyPayload(
+  counts: Map<object, number>,
+  key: object,
+  bytes: number,
+  mode: 'acquire' | 'release',
+): number {
+  const count = counts.get(key) ?? 0
+  if (mode === 'acquire') {
+    counts.set(key, count + 1)
+    return count === 0 ? bytes : 0
   }
-  return start === 0 ? entries : entries.slice(start)
+  if (count === 0) return 0
+  if (count === 1) {
+    counts.delete(key)
+    return -bytes
+  }
+  counts.set(key, count - 1)
+  return 0
+}
+
+function applyOperationPayloads(
+  operation: DrawingOperation,
+  counts: Map<object, number>,
+  mode: 'acquire' | 'release',
+): number {
+  const opBytes = operation.kind === 'stroke' ? OPERATION_OVERHEAD : OPERATION_OVERHEAD + 64
+  let delta = applyPayload(counts, operation, opBytes, mode)
+  if (operation.kind === 'stroke') {
+    delta += applyPayload(counts, operation.points, operation.points.length * POINT_BYTES, mode)
+  }
+  return delta
+}
+
+function applyEntryBudget(
+  entry: HistoryEntry,
+  counts: Map<object, number>,
+  mode: 'acquire' | 'release',
+): number {
+  if (entry.kind === 'operation_appended') {
+    // Respect explicit synthetic `bytes` overrides used in unit tests; otherwise
+    // ref-count the shared operation and immutable `points` array by identity.
+    if (entry.bytes === estimateOperationBytes(entry.operation)) {
+      return applyOperationPayloads(entry.operation, counts, mode)
+    }
+    return mode === 'acquire' ? entry.bytes : -entry.bytes
+  }
+  if (entry.kind === 'layer_cleared') {
+    let delta = mode === 'acquire' ? entry.bytes : -entry.bytes
+    for (const operation of entry.operations) {
+      delta += applyOperationPayloads(operation, counts, mode)
+    }
+    return delta
+  }
+  return mode === 'acquire' ? entry.bytes : -entry.bytes
+}
+
+/** Estimate retained history bytes across `entries`, charging shared operation payloads once by identity. */
+export function estimateHistoryBytes(entries: readonly HistoryEntry[]): number {
+  const counts = new Map<object, number>()
+  let total = 0
+  for (const entry of entries) {
+    total += applyEntryBudget(entry, counts, 'acquire')
+  }
+  return total
+}
+
+function trimEntries(
+  entries: HistoryEntry[],
+  limits: HistoryLimits,
+  evictFrom: 'start' | 'end',
+): HistoryEntry[] {
+  const counts = new Map<object, number>()
+  let total = 0
+  for (const entry of entries) {
+    total += applyEntryBudget(entry, counts, 'acquire')
+  }
+  let start = 0
+  let end = entries.length
+  // Keep at least the newest entry even if it alone exceeds maxBytes.
+  while (end - start > limits.maxEntries || (total > limits.maxBytes && end - start > 1)) {
+    const evicted = evictFrom === 'start' ? entries[start++]! : entries[--end]!
+    total += applyEntryBudget(evicted, counts, 'release')
+  }
+  return start === 0 && end === entries.length ? entries : entries.slice(start, end)
+}
+
+export function trimPast(entries: HistoryEntry[], limits: HistoryLimits): HistoryEntry[] {
+  return trimEntries(entries, limits, 'start')
 }
 
 export function trimFuture(entries: HistoryEntry[], limits: HistoryLimits): HistoryEntry[] {
-  let total = entries.reduce((sum, entry) => sum + entry.bytes, 0)
-  let end = entries.length
-  // Future is newest-first; drop from the end (oldest redo entries).
-  while (end > limits.maxEntries || (total > limits.maxBytes && end > 1)) {
-    end -= 1
-    total -= entries[end]!.bytes
-  }
-  return end === entries.length ? entries : entries.slice(0, end)
+  return trimEntries(entries, limits, 'end')
 }

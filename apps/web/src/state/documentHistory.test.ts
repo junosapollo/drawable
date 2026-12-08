@@ -3,6 +3,7 @@ import type { DrawingDocument, DrawingLayer, DrawingOperation, StrokeOperation }
 import {
   DEFAULT_HISTORY_LIMITS,
   applyHistoryEntry,
+  estimateHistoryBytes,
   estimateOperationBytes,
   layerClearedEntry,
   layerMovedEntry,
@@ -95,11 +96,14 @@ describe('document history entries', () => {
     expect(applyHistoryEntry(base, layerMovedEntry('a', 0, 5), 'redo')).toBe(base)
   })
 
-  it('retains the removed operations array for a clear', () => {
+  it('retains the removed operations array for a clear without double-counting its bytes', () => {
     const operations = [stroke('a'), stroke('b')]
+    const operationsBytes = operations.reduce((sum, operation) => sum + estimateOperationBytes(operation), 0)
     const base = documentWith([layer('layer-1', operations)])
     const entry = layerClearedEntry('layer-1', operations)
-    expect(entry.bytes).toBeGreaterThan(operations.reduce((sum, operation) => sum + estimateOperationBytes(operation), 0))
+    expect(entry.bytes).toBe(128)
+    expect(entry.bytes).toBeLessThan(operationsBytes)
+    expect(estimateHistoryBytes([entry])).toBe(128 + operationsBytes)
 
     const cleared = applyHistoryEntry(base, entry, 'redo')
     expect(cleared.layers[0]?.operations).toEqual([])
@@ -158,5 +162,49 @@ describe('history trimming', () => {
 
   it('exposes the documented default limits', () => {
     expect(DEFAULT_HISTORY_LIMITS).toEqual({ maxEntries: 500, maxBytes: 32 * 1024 * 1024 })
+  })
+})
+
+describe('shared payload ref-counting', () => {
+  it('charges shared stroke payloads once across operation_appended and layer_cleared', () => {
+    const strokes = Array.from({ length: 4 }, (_, index) => stroke(`s-${index}`, 50))
+    const perStroke = estimateOperationBytes(strokes[0]!)
+    const appends = strokes.map((item) => operationAppendedEntry('layer-1', item))
+    const clear = layerClearedEntry('layer-1', strokes)
+    const entries = [...appends, clear]
+
+    expect(estimateHistoryBytes(entries)).toBe(4 * perStroke + 128)
+    expect(trimPast(entries, { maxEntries: 10, maxBytes: 4 * perStroke + 128 })).toEqual(entries)
+    expect(trimFuture(entries, { maxEntries: 10, maxBytes: 4 * perStroke + 128 })).toEqual(entries)
+  })
+
+  it('keeps charging pinned operations on clear after prior appends are evicted, and releases on clear eviction', () => {
+    const strokes = Array.from({ length: 4 }, (_, index) => stroke(`s-${index}`, 50))
+    const perStroke = estimateOperationBytes(strokes[0]!)
+    const appends = strokes.map((item) => operationAppendedEntry('layer-1', item))
+    const clear = layerClearedEntry('layer-1', strokes)
+    const afterClear = titleChangedEntry('Untitled', 'After clear')
+    const entries = [...appends, clear, afterClear]
+
+    // Evicting `appends` alone does not free `strokes` because `clear` still pins them;
+    // `clear` itself must be evicted to drop retained bytes below maxBytes.
+    expect(trimPast(entries, { maxEntries: 10, maxBytes: 4 * perStroke + 128 })).toEqual([afterClear])
+    expect(estimateHistoryBytes([clear])).toBe(4 * perStroke + 128)
+  })
+
+  it('counts repeated clear entries sharing the same operations array once', () => {
+    const strokes = Array.from({ length: 3 }, (_, index) => stroke(`s-${index}`, 40))
+    const perStroke = estimateOperationBytes(strokes[0]!)
+    const firstClear = layerClearedEntry('layer-1', strokes)
+    const secondClear = layerClearedEntry('layer-1', strokes)
+
+    expect(estimateHistoryBytes([firstClear, secondClear])).toBe(3 * perStroke + 256)
+    expect(trimFuture([firstClear, secondClear], { maxEntries: 10, maxBytes: 3 * perStroke + 256 })).toEqual([
+      firstClear,
+      secondClear,
+    ])
+    expect(trimFuture([firstClear, secondClear], { maxEntries: 10, maxBytes: 3 * perStroke + 128 })).toEqual([
+      firstClear,
+    ])
   })
 })
