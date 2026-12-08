@@ -110,6 +110,7 @@ desktop.ini
 *~
 
 # AI agents & editor assistants
+AGENTS.md
 .claude/
 .opencode/
 .cursor/
