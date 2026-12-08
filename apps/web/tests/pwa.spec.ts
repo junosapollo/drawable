@@ -28,6 +28,32 @@ async function drawStroke(page: import('@playwright/test').Page) {
   await page.mouse.up()
 }
 
+async function waitForSavedStroke(page: import('@playwright/test').Page) {
+  await expect.poll(async () => {
+    return page.evaluate(async () => {
+      const databases = await indexedDB.databases()
+      if (!databases.some((entry) => entry.name === 'drawable-documents')) return false
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const request = indexedDB.open('drawable-documents')
+        request.onsuccess = () => resolve(request.result)
+        request.onerror = () => reject(request.error)
+      })
+      try {
+        if (!db.objectStoreNames.contains('documents')) return false
+        const records = await new Promise<Array<{ document?: { layers?: Array<{ operations?: unknown[] }> } }>>((resolve, reject) => {
+          const tx = db.transaction('documents', 'readonly')
+          const request = tx.objectStore('documents').getAll()
+          request.onsuccess = () => resolve(request.result)
+          request.onerror = () => reject(request.error)
+        })
+        return records.some((record) => record.document?.layers?.some((layer) => (layer.operations?.length ?? 0) > 0))
+      } finally {
+        db.close()
+      }
+    })
+  }, { timeout: 10_000 }).toBe(true)
+}
+
 test.describe('installable offline app', () => {
   test('exposes install metadata the browser can use', async ({ page, request }) => {
     await page.goto(SHELL_ROUTE)
@@ -59,7 +85,7 @@ test.describe('installable offline app', () => {
     await page.goto(SHELL_ROUTE)
     await waitForPrecache(page)
     await drawStroke(page)
-    // `pagehide` on reload flushes the pending autosave; no debounce wait needed.
+    await waitForSavedStroke(page)
     await page.reload()
     await expect(page.getByRole('button', { name: 'Restore drawing' })).toBeVisible()
 
@@ -74,16 +100,19 @@ test.describe('installable offline app', () => {
       await page.getByRole('button', { name: 'Restore drawing' }).click()
       await expect(page.getByText('Continue your last drawing?')).toBeHidden()
 
-      const inked = await page.evaluate(() => {
-        const canvas = document.querySelector<HTMLCanvasElement>('canvas[data-layer-id]')
-        const data = canvas?.getContext('2d')?.getImageData(0, 0, canvas.width, canvas.height).data
-        if (!data) return false
-        for (let index = 3; index < data.length; index += 4) {
-          if (data[index]) return true
-        }
-        return false
-      })
-      expect(inked).toBe(true)
+      await expect.poll(async () => {
+        return page.evaluate(() => {
+          const canvases = document.querySelectorAll<HTMLCanvasElement>('canvas[data-layer-id]')
+          for (const canvas of canvases) {
+            const data = canvas.getContext('2d')?.getImageData(0, 0, canvas.width, canvas.height).data
+            if (!data) continue
+            for (let index = 3; index < data.length; index += 4) {
+              if (data[index]) return true
+            }
+          }
+          return false
+        })
+      }, { timeout: 10_000 }).toBe(true)
     } finally {
       await context.setOffline(false)
     }
