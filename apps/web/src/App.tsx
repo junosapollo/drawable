@@ -1,6 +1,7 @@
 import { lazy, Suspense } from 'react'
 import { Navigate, Route, Routes } from 'react-router-dom'
 import { M0EffortTracker } from './components/M0EffortTracker'
+import { PwaUpdateBanner } from './components/PwaUpdateBanner'
 
 const DrawPage = lazy(() => import('./pages/DrawPage'))
 const CuratePage = lazy(() => import('./pages/CuratePage'))
@@ -27,6 +28,7 @@ export function App() {
         <Route path="*" element={<Navigate to="/draw" replace />} />
       </Routes>
       <M0EffortTracker />
+      <PwaUpdateBanner />
     </Suspense>
   )
 }

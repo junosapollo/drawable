@@ -2,7 +2,10 @@
   "name": "drawable",
   "private": true,
   "version": "0.1.0",
-  "workspaces": ["apps/*", "packages/*"],
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
   "scripts": {
     "dev": "npm run dev --workspace=@drawable/web",
     "build": "npm run build --workspace=@drawable/web",
@@ -27,7 +30,8 @@
     "data:audit": "uv run --package drawable-api drawable sources audit",
     "api:openapi": "uv run --package drawable-api python scripts/export_openapi.py",
     "api:contracts": "npm run api:openapi && npm --workspace=@drawable/contracts run generate",
-    "api:contracts:check": "uv run --package drawable-api python scripts/export_openapi.py --check && npm --workspace=@drawable/contracts run check"
+    "api:contracts:check": "uv run --package drawable-api python scripts/export_openapi.py --check && npm --workspace=@drawable/contracts run check",
+    "verify:offline-shell": "npm run verify:offline-shell --workspace=@drawable/web"
   },
   "devDependencies": {
     "playwright": "1.63.0"
