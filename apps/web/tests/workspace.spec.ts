@@ -71,6 +71,59 @@ async function drawAt(page: import('@playwright/test').Page, box: NonNullable<Aw
   await page.mouse.up()
 }
 
+function documentIdOf(page: import('@playwright/test').Page) {
+  const id = new URL(page.url()).searchParams.get('document')
+  if (!id) throw new Error(`No document id in ${page.url()}`)
+  return id
+}
+
+async function renameDocument(page: import('@playwright/test').Page, title: string) {
+  // The title field is hidden in portrait layouts, so commit through the same
+  // store action the field uses.
+  await page.evaluate(async (title) => {
+    const { documentStore } = await import(new URL('/src/state/documentStore.ts', location.origin).href)
+    documentStore.getState().setTitle(title)
+  }, title)
+}
+
+/** Activation pins ?document= into the URL once the workspace has hydrated. */
+async function waitForWorkspaceReady(page: import('@playwright/test').Page) {
+  await expect.poll(() => new URL(page.url()).searchParams.has('document'), { timeout: 10_000 }).toBe(true)
+}
+
+async function expectInkOnCanvas(page: import('@playwright/test').Page) {
+  await expect.poll(() => page.locator('canvas.drawing-surface').evaluateAll((canvases) => canvases.some((canvas) => {
+    const context = (canvas as HTMLCanvasElement).getContext('2d')
+    if (!context) return false
+    const pixels = context.getImageData(0, 0, context.canvas.width, context.canvas.height).data
+    for (let index = 3; index < pixels.length; index += 4) if (pixels[index]) return true
+    return false
+  })), { timeout: 10_000 }).toBe(true)
+}
+
+/** Poll IndexedDB until the current generation of a document matches expectations. */
+async function waitForPersisted(page: import('@playwright/test').Page, documentId: string, expected: { title?: string; operations?: number }) {
+  await expect.poll(() => page.evaluate(async ({ documentId, expected }) => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open('drawable-documents', 2)
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error)
+    })
+    try {
+      const saved = await new Promise<{ document?: { title?: string; layers?: Array<{ operations?: Array<{ id: string }> }> } } | undefined>((resolve, reject) => {
+        const request = db.transaction('documents').objectStore('documents').get(`document:${documentId}:current`)
+        request.onsuccess = () => resolve(request.result)
+        request.onerror = () => reject(request.error)
+      })
+      const operations = saved?.document?.layers?.flatMap((layer) => layer.operations ?? []) ?? []
+      return (expected.title === undefined || saved?.document?.title === expected.title)
+        && (expected.operations === undefined || operations.length >= expected.operations)
+    } finally {
+      db.close()
+    }
+  }, { documentId, expected }), { timeout: 10_000 }).toBe(true)
+}
+
 test('draws strokes and advances fixture references', async ({ page }) => {
   await page.goto('/draw')
   await expect(page.getByLabel('Drawing canvas')).toBeVisible()
@@ -145,6 +198,7 @@ test('records only an explicitly consented local sequence', async ({ page }) => 
 
 test('autosaves, restores, and exports the drawing', async ({ page }) => {
   await page.goto('/draw')
+  await waitForWorkspaceReady(page)
   const stage = page.getByLabel('Drawing canvas')
   const box = await stage.boundingBox()
   if (!box) throw new Error('Canvas stage has no bounds')
@@ -152,16 +206,130 @@ test('autosaves, restores, and exports the drawing', async ({ page }) => {
   await page.mouse.down()
   await page.mouse.move(box.x + box.width * 0.6, box.y + box.height * 0.55, { steps: 10 })
   await page.mouse.up()
-  await page.waitForTimeout(900)
+  // Reload immediately: hiding the page must flush the pending save instead of
+  // relying on the 500 ms debounce to have fired first.
   await page.reload()
   await expect(page.getByText('Continue your last drawing?')).toBeVisible()
   await page.getByRole('button', { name: 'Restore drawing' }).click()
   await expect(page.getByText('Continue your last drawing?')).toBeHidden()
+  await expectInkOnCanvas(page)
   const downloadPromise = page.waitForEvent('download')
   await page.getByRole('button', { name: 'Export drawing' }).click()
   await page.getByRole('button', { name: /PNG · White background/ }).click()
   const download = await downloadPromise
   expect(download.suggestedFilename()).toBe('Untitled-drawing.png')
+})
+
+test('flushes a pending save before the tab closes', async ({ page, context }) => {
+  const drawing = await context.newPage()
+  await drawing.goto('/draw')
+  await waitForWorkspaceReady(drawing)
+  const stage = drawing.getByLabel('Drawing canvas')
+  await expect(stage).toBeVisible()
+  const box = await stage.boundingBox()
+  if (!box) throw new Error('Canvas stage has no bounds')
+  await drawAt(drawing, box, 0.4)
+  // Close immediately after the stroke — well inside the debounce window — and
+  // require the closing tab's flush to have persisted the drawing.
+  await drawing.close({ runBeforeUnload: true })
+  await page.goto('/draw')
+  await expect(page.getByText('Continue your last drawing?')).toBeVisible()
+  await page.getByRole('button', { name: 'Restore drawing' }).click()
+  await expect(page.getByText('Continue your last drawing?')).toBeHidden()
+  await expectInkOnCanvas(page)
+})
+
+test('re-offers the same drawing after a refresh even when other tabs save meanwhile', async ({ context }) => {
+  const tabA = await context.newPage()
+  await tabA.goto('/draw')
+  await waitForWorkspaceReady(tabA)
+  const stageA = tabA.getByLabel('Drawing canvas')
+  const boxA = await stageA.boundingBox()
+  if (!boxA) throw new Error('Canvas stage has no bounds')
+  await renameDocument(tabA, 'Drawing A')
+  await drawAt(tabA, boxA, 0.4)
+  const idA = documentIdOf(tabA)
+  await waitForPersisted(tabA, idA, { title: 'Drawing A', operations: 1 })
+
+  const tabB = await context.newPage()
+  await tabB.goto('/draw')
+  await waitForWorkspaceReady(tabB)
+  await expect(tabB.getByText('Continue your last drawing?')).toBeVisible()
+  await tabB.getByRole('button', { name: 'Start new' }).click()
+  const stageB = tabB.getByLabel('Drawing canvas')
+  const boxB = await stageB.boundingBox()
+  if (!boxB) throw new Error('Canvas stage has no bounds')
+  await renameDocument(tabB, 'Drawing B')
+  await drawAt(tabB, boxB, 0.45)
+  const idB = documentIdOf(tabB)
+  await waitForPersisted(tabB, idB, { title: 'Drawing B', operations: 1 })
+
+  // A third tab stands on its restore offer for drawing B.
+  const tabC = await context.newPage()
+  await tabC.goto('/draw')
+  await waitForWorkspaceReady(tabC)
+  await expect(tabC.getByText('Continue your last drawing?')).toBeVisible()
+  await expect(tabC.getByText(/Drawing B/)).toBeVisible()
+
+  // Drawing A saves again and becomes the most recently saved drawing.
+  await drawAt(tabA, boxA, 0.55)
+  await waitForPersisted(tabA, idA, { operations: 2 })
+
+  // Refreshing the waiting tab must re-offer drawing B, not the other tab's A.
+  await tabC.reload()
+  await expect(tabC.getByText('Continue your last drawing?')).toBeVisible()
+  await expect(tabC.getByText(/Drawing B/)).toBeVisible()
+  expect(documentIdOf(tabC)).toBe(idB)
+})
+
+test('returning to the draw workspace keeps this tab\'s own drawing', async ({ context }) => {
+  const tabA = await context.newPage()
+  await tabA.goto('/draw')
+  await waitForWorkspaceReady(tabA)
+  const stageA = tabA.getByLabel('Drawing canvas')
+  const boxA = await stageA.boundingBox()
+  if (!boxA) throw new Error('Canvas stage has no bounds')
+  await renameDocument(tabA, 'Drawing A')
+  await drawAt(tabA, boxA, 0.4)
+  await waitForPersisted(tabA, documentIdOf(tabA), { title: 'Drawing A', operations: 1 })
+
+  const tabB = await context.newPage()
+  await tabB.goto('/draw')
+  await waitForWorkspaceReady(tabB)
+  await expect(tabB.getByText('Continue your last drawing?')).toBeVisible()
+  await tabB.getByRole('button', { name: 'Start new' }).click()
+  const stageB = tabB.getByLabel('Drawing canvas')
+  const boxB = await stageB.boundingBox()
+  if (!boxB) throw new Error('Canvas stage has no bounds')
+  await renameDocument(tabB, 'Drawing B')
+  await drawAt(tabB, boxB, 0.45)
+  await waitForPersisted(tabB, documentIdOf(tabB), { title: 'Drawing B', operations: 1 })
+
+  // Switch away and back inside tab A: it must offer tab A's drawing, not the
+  // other tab's more recent one.
+  await tabA.getByRole('button', { name: 'Switch workspace' }).click()
+  await tabA.getByRole('menuitem', { name: /^M0$/ }).click()
+  await expect(tabA.getByLabel('M0 active effort timer')).toBeVisible()
+  await tabA.getByRole('button', { name: 'Switch workspace' }).click()
+  await tabA.getByRole('menuitem', { name: /^Draw$/ }).click()
+  await expect(tabA.getByText('Continue your last drawing?')).toBeVisible()
+  await expect(tabA.getByText(/Drawing A/)).toBeVisible()
+})
+
+test('asks the browser to keep local drawings instead of evicting them', async ({ page }) => {
+  await page.addInitScript(() => {
+    const storage = navigator.storage
+    const original = storage.persist.bind(storage)
+    Object.defineProperty(storage, 'persist', {
+      configurable: true,
+      value: () => {
+        (window as unknown as { __persistRequested?: boolean }).__persistRequested = true
+        return original()
+      },
+    })
+  })
+  await page.goto('/draw')
+  await expect.poll(() => page.evaluate(() => Boolean((window as unknown as { __persistRequested?: boolean }).__persistRequested)), { timeout: 5_000 }).toBe(true)
 })
 
 test('exports and reopens an editable drawable project in a new tab', async ({ page }) => {

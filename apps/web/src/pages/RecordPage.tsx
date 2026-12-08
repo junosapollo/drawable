@@ -91,6 +91,9 @@ export default function RecordPage() {
           })
         },
       })
+      // The recorder starts from a blank in-memory document — there is no
+      // persisted-document load step, so drawing input is accepted immediately.
+      storeRef.current.setState({ hasHydrated: true })
     }
     return storeRef.current
   }

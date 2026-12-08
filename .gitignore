@@ -1,6 +1,7 @@
 # Project-specific ignored paths
 NEW/
 docs/*
+!docs/why-i-did-it/
 datasets/
 artifacts/
 reports/private/
