@@ -125,6 +125,16 @@ function moveLayerTo(document: DrawingDocument, layerId: string, target: number)
   return { ...document, layers }
 }
 
+function removeLastOperationById(operations: DrawingOperation[], operationId: string): DrawingOperation[] {
+  if (operations.at(-1)?.id === operationId) return operations.slice(0, -1)
+  for (let index = operations.length - 1; index >= 0; index -= 1) {
+    if (operations[index]?.id === operationId) {
+      return [...operations.slice(0, index), ...operations.slice(index + 1)]
+    }
+  }
+  return operations
+}
+
 export function applyHistoryEntry(
   document: DrawingDocument,
   entry: HistoryEntry,
@@ -135,22 +145,26 @@ export function applyHistoryEntry(
       const layer = findLayer(document, entry.layerId)
       if (!layer) return document
       if (direction === 'redo') {
-        if (layer.operations.at(-1)?.id === entry.operation.id) return document
+        if (layer.operations.some((operation) => operation.id === entry.operation.id)) return document
         return replaceLayer(document, entry.layerId, (current) => ({
           ...current,
           operations: [...current.operations, entry.operation],
         }))
       }
-      const operations = layer.operations.at(-1)?.id === entry.operation.id
-        ? layer.operations.slice(0, -1)
-        : layer.operations.filter((operation) => operation.id !== entry.operation.id)
-      return replaceLayer(document, entry.layerId, (current) => ({ ...current, operations }))
+      return replaceLayer(document, entry.layerId, (current) => {
+        const operations = removeLastOperationById(current.operations, entry.operation.id)
+        return operations === current.operations ? current : { ...current, operations }
+      })
     }
-    case 'layer_properties_changed':
-      return replaceLayer(document, entry.layerId, (layer) => ({
-        ...layer,
-        ...(direction === 'redo' ? entry.after : entry.before),
-      }))
+    case 'layer_properties_changed': {
+      const patch = direction === 'redo' ? entry.after : entry.before
+      return replaceLayer(document, entry.layerId, (layer) => {
+        if (layer.name === patch.name && layer.visible === patch.visible && layer.opacity === patch.opacity) {
+          return layer
+        }
+        return { ...layer, ...patch }
+      })
+    }
     case 'layer_moved':
       return moveLayerTo(
         document,
@@ -158,17 +172,26 @@ export function applyHistoryEntry(
         direction === 'redo' ? entry.to : entry.from,
       )
     case 'layer_cleared':
-      return replaceLayer(document, entry.layerId, (layer) => ({
-        ...layer,
-        operations: direction === 'redo' ? [] : entry.operations,
-      }))
-    case 'title_changed':
-      return { ...document, title: direction === 'redo' ? entry.after : entry.before }
-    case 'trace_changed':
-      return {
-        ...document,
-        trace: { ...document.trace, ...(direction === 'redo' ? entry.after : entry.before) },
-      }
+      return replaceLayer(document, entry.layerId, (layer) => {
+        if (direction === 'redo' && layer.operations.length === 0) return layer
+        if (direction === 'undo' && layer.operations === entry.operations) return layer
+        return {
+          ...layer,
+          operations: direction === 'redo' ? [] : entry.operations,
+        }
+      })
+    case 'title_changed': {
+      const title = direction === 'redo' ? entry.after : entry.before
+      return title === document.title ? document : { ...document, title }
+    }
+    case 'trace_changed': {
+      const patch = direction === 'redo' ? entry.after : entry.before
+      const trace = document.trace
+      const changed = (Object.keys(patch) as (keyof TracePatch)[]).some(
+        (key) => patch[key] !== undefined && patch[key] !== trace[key],
+      )
+      return changed ? { ...document, trace: { ...trace, ...patch } } : document
+    }
     default: {
       const exhaustive: never = entry
       return exhaustive

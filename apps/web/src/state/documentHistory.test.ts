@@ -69,6 +69,24 @@ describe('document history entries', () => {
     expect(removed.layers[1]).toBe(base.layers[1])
   })
 
+  it('rejects non-adjacent duplicate operation IDs on redo and removes only one matching ID on undo', () => {
+    const first = stroke('dup')
+    const middle = stroke('middle')
+    const duplicate = stroke('dup')
+    const base = documentWith([layer('layer-1', [first, middle])])
+
+    // Non-adjacent duplicate ID on redo must be a no-op returning the exact document.
+    expect(applyHistoryEntry(base, operationAppendedEntry('layer-1', duplicate), 'redo')).toBe(base)
+
+    // Imported/pre-existing duplicate IDs: undoing when not last removes only the last match.
+    const withExistingDuplicate = documentWith([layer('layer-1', [first, duplicate, middle])])
+    const undone = applyHistoryEntry(withExistingDuplicate, operationAppendedEntry('layer-1', duplicate), 'undo')
+    expect(undone.layers[0]?.operations).toEqual([first, middle])
+
+    // Undoing a missing operation ID is also a no-op returning the exact document.
+    expect(applyHistoryEntry(base, operationAppendedEntry('layer-1', stroke('missing')), 'undo')).toBe(base)
+  })
+
   it('restores layer settings without touching operations', () => {
     const operations = [stroke('a')]
     const base = documentWith([layer('layer-1', operations)])

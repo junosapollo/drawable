@@ -284,9 +284,64 @@ describe('document store history semantics', () => {
     store.getState().clearLayer('layer-1')
     store.getState().setTitle('Untitled drawing')
     store.getState().setResolvedTraceImage(null)
+    store.getState().clearTrace()
+    store.getState().updateTrace({})
+    store.getState().updateTrace({ opacity: 0.3, scale: 1, visible: true })
     store.getState().undo()
     store.getState().redo()
     expect(store.getState()).toBe(state)
+  })
+
+  it('does not create phantom undo steps, drop future, or emit commands on duplicate operation IDs', () => {
+    const commands: DocumentCommand[] = []
+    const store = createDocumentStore({ onCommand: (command) => commands.push(command) })
+
+    store.getState().commitOperation(stroke('first'))
+    store.getState().commitOperation(stroke('second'))
+    store.getState().commitOperation(stroke('to-undo'))
+    store.getState().undo()
+
+    const snapshotBeforeDuplicates = store.getState()
+    expect(snapshotBeforeDuplicates.past).toHaveLength(2)
+    expect(snapshotBeforeDuplicates.future).toHaveLength(1)
+    const commandCountBefore = commands.length
+
+    // Consecutive duplicate ID (`second`) and non-adjacent duplicate ID (`first`).
+    store.getState().commitOperation(stroke('second'))
+    store.getState().commitOperation(stroke('first'))
+
+    expect(store.getState()).toBe(snapshotBeforeDuplicates)
+    expect(store.getState().past).toHaveLength(2)
+    expect(store.getState().future).toHaveLength(1)
+    expect(operationsOf(store.getState().document, 0).map((op) => op.id)).toEqual(['first', 'second'])
+    expect(commands).toHaveLength(commandCountBefore)
+
+    // Replay of recorded commands must match the live document (no phantom stroke materialized).
+    const bundle = {
+      document: structuredClone(store.getState().document),
+      events: commands.map((command, index) => ({
+        seq: index,
+        atMs: index,
+        action: { type: 'document_mutation', command },
+      })),
+    } as unknown as DrawingSequenceCurrent
+    expect(documentsEquivalent(store.getState().document, replaySequence(bundle))).toBe(true)
+  })
+
+  it('does not create phantom undo steps or emit commands for trace no-ops', () => {
+    const commands: DocumentCommand[] = []
+    const store = createDocumentStore({ onCommand: (command) => commands.push(command) })
+
+    store.getState().clearTrace()
+    store.getState().updateTrace({ opacity: 0.3, scale: 1, visible: true })
+    expect(store.getState().past).toHaveLength(0)
+    expect(commands).toHaveLength(0)
+
+    store.getState().setTrace('asset-1', 'blob:trace-1')
+    const afterSet = store.getState()
+    store.getState().setTrace('asset-1', 'blob:trace-1')
+    expect(store.getState()).toBe(afterSet)
+    expect(commands).toHaveLength(1)
   })
 })
 

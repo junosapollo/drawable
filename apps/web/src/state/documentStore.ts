@@ -100,8 +100,9 @@ export function createDocumentStore(options: DocumentStoreOptions = {}): StoreAp
     state: DocumentState,
     entry: HistoryEntry,
     affectsSearch: boolean,
-  ): Pick<DocumentState, 'document' | 'past' | 'future'> {
+  ): DocumentState | Pick<DocumentState, 'document' | 'past' | 'future'> {
     const next = applyHistoryEntry(state.document, entry, 'redo')
+    if (next === state.document) return state
     return {
       document: {
         ...next,
@@ -148,10 +149,12 @@ export function createDocumentStore(options: DocumentStoreOptions = {}): StoreAp
       // Shallow copy keeps the ownership boundary cheap; `points` is shared and
       // must be treated as immutable after commit.
       const committed = { ...operation }
+      const next = commitEntry(state, operationAppendedEntry(layerId, committed), true)
+      if (next === state) return state
       if (options.onCommand) {
         options.onCommand({ type: 'operation_committed', layerId, operation: structuredClone(operation) })
       }
-      return commitEntry(state, operationAppendedEntry(layerId, committed), true)
+      return next
     }),
     updateLayer: (id, update) => set((state) => {
       const current = state.document.layers.find((layer) => layer.id === id)
@@ -185,30 +188,36 @@ export function createDocumentStore(options: DocumentStoreOptions = {}): StoreAp
       return commitEntry(state, layerClearedEntry(id, layer.operations), true)
     }),
     setTrace: (assetId, imageUrl) => set((state) => {
-      emit({ type: 'trace_updated' })
       const trace = state.document.trace
-      return commitEntry(state, traceChangedEntry(
+      const next = commitEntry(state, traceChangedEntry(
         { assetId: trace.assetId, imageUrl: trace.imageUrl, visible: trace.visible },
         { assetId, imageUrl, visible: true },
       ), false)
+      if (next === state) return state
+      emit({ type: 'trace_updated' })
+      return next
     }),
     updateTrace: (update) => set((state) => {
-      emit({ type: 'trace_updated' })
       const trace = state.document.trace
       const before: Partial<Pick<DrawingDocument['trace'], 'visible' | 'opacity' | 'scale'>> = {}
       const after: Partial<Pick<DrawingDocument['trace'], 'visible' | 'opacity' | 'scale'>> = {}
-      if (update.visible !== undefined) { before.visible = trace.visible; after.visible = update.visible }
-      if (update.opacity !== undefined) { before.opacity = trace.opacity; after.opacity = update.opacity }
-      if (update.scale !== undefined) { before.scale = trace.scale; after.scale = update.scale }
-      return commitEntry(state, traceChangedEntry(before, after), false)
+      if (update.visible !== undefined && update.visible !== trace.visible) { before.visible = trace.visible; after.visible = update.visible }
+      if (update.opacity !== undefined && update.opacity !== trace.opacity) { before.opacity = trace.opacity; after.opacity = update.opacity }
+      if (update.scale !== undefined && update.scale !== trace.scale) { before.scale = trace.scale; after.scale = update.scale }
+      const next = commitEntry(state, traceChangedEntry(before, after), false)
+      if (next === state) return state
+      emit({ type: 'trace_updated' })
+      return next
     }),
     clearTrace: () => set((state) => {
-      emit({ type: 'trace_updated' })
       const trace = state.document.trace
-      return commitEntry(state, traceChangedEntry(
+      const next = commitEntry(state, traceChangedEntry(
         { assetId: trace.assetId, imageUrl: trace.imageUrl },
         { assetId: null, imageUrl: null },
       ), false)
+      if (next === state) return state
+      emit({ type: 'trace_updated' })
+      return next
     }),
     setResolvedTraceImage: (imageUrl) => set((state) => {
       if (state.document.trace.imageUrl === imageUrl) return state
